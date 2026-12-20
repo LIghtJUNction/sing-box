@@ -3,6 +3,7 @@ package clashapi
 import (
 	"context"
 	"net/http"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -187,6 +188,19 @@ func updateProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Serialize dashboard persistence with other Clash selector writes.
+	magicnetSelectorMu.Lock()
+	defer magicnetSelectorMu.Unlock()
+	if !slices.Contains(selector.All(), req.Name) {
+		render.Status(r, http.StatusBadRequest)
+		render.JSON(w, r, newError("Selector update error: not found"))
+		return
+	}
+	if err := persistMagicNetSelector(r, selector.Tag(), req.Name); err != nil {
+		render.Status(r, http.StatusServiceUnavailable)
+		render.JSON(w, r, newError("Selector persistence unavailable"))
+		return
+	}
 	if !selector.SelectOutbound(req.Name) {
 		render.Status(r, http.StatusBadRequest)
 		render.JSON(w, r, newError("Selector update error: not found"))

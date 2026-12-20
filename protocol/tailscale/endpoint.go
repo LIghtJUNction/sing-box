@@ -87,6 +87,7 @@ type Endpoint struct {
 	platformInterface adapter.PlatformInterface
 	detour            string
 	server            *tsnet.Server
+	binding           systemBinding
 	stack             *tun.Go
 	returnAccess      sync.Mutex
 	returnPath        tun.Return
@@ -276,6 +277,7 @@ func (t *Endpoint) start(scope *adapter.Scope) error {
 	if err != nil {
 		return err
 	}
+	t.binding = binding
 	t.server.ControlFunc = binding.control
 	t.server.ListenPacketFunc = binding.listenPacket
 	t.server.DefaultRouteFunc = binding.defaultRoute
@@ -332,6 +334,10 @@ func (t *Endpoint) postStart(scope *adapter.Scope) error {
 		return err
 	}
 	scope.Add(t.server.Close)
+	if netMon, loaded := t.server.Sys().NetMon.GetOK(); loaded {
+		unwatch := t.binding.watch(netMon)
+		scope.Add(func() error { unwatch(); return nil })
+	}
 	localBackend := t.server.ExportLocalBackend()
 	t.localBackend.Store(localBackend)
 	scope.Add(func() error {

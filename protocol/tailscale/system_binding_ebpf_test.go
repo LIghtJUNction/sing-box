@@ -19,7 +19,8 @@ import (
 
 type bindingTestNetwork struct {
 	adapter.NetworkManager
-	finder *control.DefaultInterfaceFinder
+	finder  *control.DefaultInterfaceFinder
+	monitor tun.DefaultInterfaceMonitor
 }
 
 func (n *bindingTestNetwork) AutoRedirectOutputMark() uint32 { return 0 }
@@ -28,6 +29,9 @@ func (n *bindingTestNetwork) AutoDetectInterfaceFunc() control.Func {
 }
 func (n *bindingTestNetwork) InterfaceFinder() control.InterfaceFinder { return n.finder }
 func (n *bindingTestNetwork) InterfaceMonitor() tun.DefaultInterfaceMonitor {
+	if n.monitor != nil {
+		return n.monitor
+	}
 	return bindingTestMonitor{}
 }
 
@@ -71,5 +75,37 @@ func TestSystemBindingProtectsSecondaryUDPEgressSockets(t *testing.T) {
 	defer packetConn.Close()
 	if actual := protected.Load(); actual != 2 {
 		t.Fatalf("socket protection called %d times; primary and secondary egress sockets both need protection", actual)
+	}
+}
+
+type switchingBindingMonitor struct {
+	tun.DefaultInterfaceMonitor
+	current *control.Interface
+}
+
+func (m *switchingBindingMonitor) DefaultInterface() *control.Interface { return m.current }
+
+func TestSystemBindingFollowsCLIDefaultInterface(t *testing.T) {
+	monitor := &switchingBindingMonitor{}
+	finder := control.NewDefaultInterfaceFinder()
+	ctx := service.ContextWith[adapter.NetworkManager](context.Background(), &bindingTestNetwork{finder: finder, monitor: monitor})
+	binding, err := newSystemBinding(ctx, log.NewNOPFactory().Logger())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if binding.defaultRoute == nil || binding.interfaceFinder == nil {
+		t.Fatal("CLI without platform interface must use network monitor")
+	}
+	for _, candidate := range []control.Interface{{Name: "rmnet_fixture", Index: 11}, {Name: "wlan_fixture", Index: 12}, {Name: "rmnet_fixture", Index: 11}} {
+		monitor.current = &candidate
+		got, err := binding.defaultRoute()
+		if err != nil || got.InterfaceName != candidate.Name || got.InterfaceIndex != candidate.Index {
+			t.Fatalf("default route not updated: %v, %v", got, err)
+		}
+	}
+	monitor.current = nil
+	got, err := binding.defaultRoute()
+	if err != nil || got.InterfaceName != "" {
+		t.Fatalf("missing default route: %v, %v", got, err)
 	}
 }
