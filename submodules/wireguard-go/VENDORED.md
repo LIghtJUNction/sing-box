@@ -75,7 +75,19 @@ blocking packet injection intact. Sleep-aware age calculations use the same
 AWG timeout accessors as before; they do not substitute upstream constants
 for configured intervals. Buffer sizes and allocation pools are unchanged.
 
+## Tailscale interoperability
+
+MagicNet builds WireGuard, AWG and Tailscale together. The device layout
+keeps its zero prefix. Only the `with_tailscale` magicsock adapter in
+`device/lx_tailscale_bind.go` reserves the eight writable bytes required
+by the pinned Tailscale Geneve sender, including for direct UDP. The
+adapter owns its batch buffers until Send returns. The native WireGuard
+and AWG binds retain their original datagrams and offsets.
+
 ## Regression evidence
+
+- `device/lx_tailscale_bind_test.go` covers independent per-packet prefixes,
+  unchanged input, error propagation, existing headroom and concurrent sends.
 
 - `device/peer_lookup_psk_test.go` exercises real Noise authentication and both
   derived transport directions, accepting matching/no PSK and rejecting wrong

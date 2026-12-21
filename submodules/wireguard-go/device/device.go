@@ -366,7 +366,9 @@ func NewDevice(ctx context.Context, tunDevice tun.Device, bind conn.Bind, logger
 	device.state.state.Store(uint32(deviceStateDown))
 	device.closed = make(chan struct{})
 	device.log = logger
-	device.net.bind = bind
+	// lx:begin tailscale — leave ordinary binds untouched.
+	device.net.bind = lxTransportBind(bind)
+	// lx:end tailscale
 	device.tun.device = tunDevice
 	mtu, err := device.tun.device.MTU()
 	if err != nil {

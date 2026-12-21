@@ -36,6 +36,8 @@ Upstream sing-box AWG не принимает ([#4045](https://github.com/SagerN
 
 **Ключевой инвариант — `MessageEncapsulatingTransportSize = 0`** ([device/noise-protocol.go](../../../submodules/wireguard-go/device/noise-protocol.go)). Upstream держит 8-байтный headroom перед transport-заголовком (для `conn.Bind.Send()`-префикса). Граф его **обнуляет**: AWG-обфускация формирует префикс сама (junk/CPS уходят отдельными буферами через `SendBuffers`, а не через encapsulating-space). При `= 0` upstream-выражения вида `buffer[MessageEncapsulatingTransportSize+MessageTransportHeaderSize:]` схлопываются к графовому виду `buffer[MessageTransportHeaderSize:]` — поэтому большинство upstream-функций компонуются с графом **без ручного weave**. Это несущий инвариант re-graft (§ ниже).
 
+В сборке `with_tailscale` только адаптер перед `magicsock` резервирует по восемь байт на пакет для заголовка Geneve. Он получает готовые датаграммы, не меняет исходные буферы и передаёт правильное смещение даже для прямого UDP. Внутренняя раскладка AWG и остальные реализации `conn.Bind` остаются без изменений.
+
 **Что граф НЕ трогает:** `conn/`, `tun/` — чисто sagernet (берутся из upstream verbatim). Обфускация замкнута в `device/`.
 
 ### Слой 2 — sing-box (проброс параметров, всё `// lx`)
