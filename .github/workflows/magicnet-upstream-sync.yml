@@ -1,0 +1,139 @@
+name: Sync upstream testing for MagicNet
+on:
+  schedule:
+    - cron: '41 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Check merge and tests without pushing or reporting issues'
+        type: boolean
+        default: true
+permissions:
+  contents: read
+concurrency:
+  group: upstream-testing-sync
+  cancel-in-progress: false
+jobs:
+  check:
+    if: github.repository == 'LIghtJUNction/sing-box' && github.ref == 'refs/heads/testing'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    outputs:
+      base: ${{ steps.merge.outputs.base }}
+      upstream: ${{ steps.merge.outputs.upstream }}
+      tree: ${{ steps.merge.outputs.tree }}
+      changed: ${{ steps.merge.outputs.changed }}
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5
+        with:
+          ref: testing
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Preview exact upstream merge
+        id: merge
+        shell: bash
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          git fetch --no-tags https://github.com/SagerNet/sing-box.git refs/heads/testing
+          base=$(git rev-parse HEAD)
+          upstream=$(git rev-parse FETCH_HEAD)
+          printf 'base=%s\nupstream=%s\n' "$base" "$upstream" >> "$GITHUB_OUTPUT"
+          if git merge-base --is-ancestor "$upstream" "$base"; then
+            echo 'changed=false' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if ! git merge-tree --write-tree --name-only "$base" "$upstream" > "$RUNNER_TEMP/merge-preview"; then
+            echo '::error::Upstream testing merge conflicts or failed; no push'
+            sed -n '2,81p' "$RUNNER_TEMP/merge-preview"
+            exit 1
+          fi
+          tree=$(head -n1 "$RUNNER_TEMP/merge-preview")
+          git cat-file -e "$tree^{tree}"
+          printf 'tree=%s\nchanged=true\n' "$tree" >> "$GITHUB_OUTPUT"
+          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+            commit-tree "$tree" -p "$base" -p "$upstream" -m 'Merge upstream testing for MagicNet' > "$RUNNER_TEMP/candidate"
+          git checkout --detach "$(cat "$RUNNER_TEMP/candidate")"
+      - uses: actions/setup-go@v5
+        if: steps.merge.outputs.changed == 'true'
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Test merged core with upstream build tags
+        if: steps.merge.outputs.changed == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          go test -v -exec sudo -tags "$(cat release/DEFAULT_BUILD_TAGS_OTHERS)" -ldflags "$(cat release/LDFLAGS)" ./...
+  publish:
+    needs: check
+    if: needs.check.result == 'success' && needs.check.outputs.changed == 'true' && (github.event_name == 'schedule' || inputs.dry_run == false)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      statuses: write
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5
+        with:
+          ref: testing
+          fetch-depth: 0
+          persist-credentials: true
+      - name: Reconstruct only the tested tree and push without force
+        shell: bash
+        env:
+          BASE: ${{ needs.check.outputs.base }}
+          UPSTREAM: ${{ needs.check.outputs.upstream }}
+          TREE: ${{ needs.check.outputs.tree }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          test "$(git rev-parse HEAD)" = "$BASE"
+          git fetch --no-tags https://github.com/SagerNet/sing-box.git refs/heads/testing
+          test "$(git rev-parse FETCH_HEAD)" = "$UPSTREAM"
+          git merge-tree --write-tree --name-only "$BASE" "$UPSTREAM" > "$RUNNER_TEMP/verified-tree"
+          test "$(head -n1 "$RUNNER_TEMP/verified-tree")" = "$TREE"
+          commit=$(git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+            commit-tree "$TREE" -p "$BASE" -p "$UPSTREAM" -m 'Merge upstream testing for MagicNet')
+          # Push the tested candidate, then record its exact commit status.
+          git push origin "$commit:refs/heads/testing"
+          gh api --method POST "repos/$GITHUB_REPOSITORY/statuses/$commit" \
+            -f state=success -f context=magicnet-upstream-sync \
+            -f description='Exact upstream merge tree passed Linux Go tests' \
+            -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+  report:
+    needs: [check, publish]
+    if: always() && !cancelled() && github.repository == 'LIghtJUNction/sing-box' && github.ref == 'refs/heads/testing' && (github.event_name == 'schedule' || inputs.dry_run == false)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      CHECK_RESULT: ${{ needs.check.result }}
+      PUBLISH_RESULT: ${{ needs.publish.result }}
+      BASE: ${{ needs.check.outputs.base }}
+      UPSTREAM: ${{ needs.check.outputs.upstream }}
+      CHANGED: ${{ needs.check.outputs.changed }}
+    steps:
+      - name: Report one persistent Issue on synchronization failure
+        shell: bash
+        run: |
+          set -euo pipefail
+          title='MagicNet core: upstream testing synchronization blocked'
+          number=$(gh issue list -R "$GITHUB_REPOSITORY" --state open --limit 100 --search '"MagicNet core: upstream testing synchronization blocked" in:title' --json title,number,author --jq '.[] | select(.title == "MagicNet core: upstream testing synchronization blocked" and (.author.login | test("^(app/)?github-actions(\\[bot\\])?$"))) | .number' | head -n1)
+          if [[ "$CHECK_RESULT" == success && ( "$PUBLISH_RESULT" == success || "$CHANGED" == false ) ]]; then
+            if [[ -n "$number" ]]; then
+              gh issue close -R "$GITHUB_REPOSITORY" "$number" --comment "Synchronization is healthy again: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            fi
+            exit 0
+          fi
+          url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          printf 'Automatic synchronization stopped without a forced merge. The previous verified core remains usable.\n\n- Fork base: %s\n- Upstream: %s\n- Check: %s\n- Publish: %s\n- Logs: %s\n\nResolve merge conflicts or failing checks before rerunning.\n' "$BASE" "$UPSTREAM" "$CHECK_RESULT" "$PUBLISH_RESULT" "$url" > "$RUNNER_TEMP/sync-issue.md"
+          if [[ -n "$number" ]]; then
+            gh issue edit -R "$GITHUB_REPOSITORY" "$number" --body-file "$RUNNER_TEMP/sync-issue.md"
+          else
+            gh issue create -R "$GITHUB_REPOSITORY" --title "$title" --body-file "$RUNNER_TEMP/sync-issue.md"
+          fi
